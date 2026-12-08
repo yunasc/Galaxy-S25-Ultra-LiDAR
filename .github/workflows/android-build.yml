@@ -92,6 +92,13 @@ jobs:
           javac -d "$classes" "$base/CaptureBudget.java" "$base/RgbPixels.java" tests/CaptureRegression.java
           java -cp "$classes" com.vavin.vl53live.CaptureRegression
 
+      - name: Test visual hull geometry and coverage rejection
+        run: |
+          classes=$(mktemp -d)
+          base=src/main/java/com/vavin/vl53live
+          javac -d "$classes" "$base/SparseBundle.java" "$base/VisualHull.java" tests/VisualHullRegression.java
+          java -cp "$classes" com.vavin.vl53live.VisualHullRegression
+
       - name: Test reconstruction coordinate conversion
         run: python3 -m unittest discover -s tools -p 'test_*.py'
 
