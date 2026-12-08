@@ -1284,11 +1284,13 @@ public final class MainActivity extends Activity {
         com.google.ar.core.Camera c = frame.getCamera();
         if (c.getTrackingState() != TrackingState.TRACKING) return;
         Pose relative;
+        int photoEpoch;
         synchronized (pairing) {
             if (anchor == null || anchorScan != id || anchor.getTrackingState() != TrackingState.TRACKING
                 || !poses.containsKey(ts)) return;
             // RGB intrinsics belong to the unrotated physical image, not display coordinates.
             relative = anchor.getPose().inverse().compose(c.getPose());
+            photoEpoch=poseEpoch;
         }
         float[] t = relative.getTranslation(), q = relative.getRotationQuaternion();
         boolean textureNeeded=photos.needed(t,q,ts);
@@ -1306,7 +1308,7 @@ public final class MainActivity extends Activity {
         try (Image im = frame.acquireCameraImage()) {
             if ((im.getTimestamp() == ts || im.getTimestamp() == frame.getTimestamp()) && size[0] == im.getWidth() && size[1]
                 == im.getHeight()) {
-                if(recordNeeded)record=ScanSession.capture(im,ts,t,q,f,pp,poseEpoch);
+                if(recordNeeded)record=ScanSession.capture(im,ts,t,q,f,pp,photoEpoch);
                 if(textureNeeded){
                     rgb = PhotoCapture.rgb(im);
                     cpu = rgb != null;
@@ -1320,7 +1322,7 @@ public final class MainActivity extends Activity {
         }
         if(record!=null){
             synchronized(pairing){
-                if(scanning&&scanId==id)sessionCapture.photo(record);
+                if(scanning&&scanId==id&&poseEpoch==photoEpoch)sessionCapture.photo(record);
             }
         }
         if(!textureNeeded)return;
