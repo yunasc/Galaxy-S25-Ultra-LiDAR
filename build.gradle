@@ -8,8 +8,8 @@ android {
         applicationId 'com.vavin.vl53live'
         minSdk 29
         targetSdk 34
-        versionCode 19
-        versionName '0.15.4'
+        versionCode 20
+        versionName '0.15.5'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
