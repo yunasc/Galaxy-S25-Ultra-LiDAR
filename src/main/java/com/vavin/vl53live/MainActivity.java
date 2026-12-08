@@ -1374,6 +1374,7 @@ public final class MainActivity extends Activity {
                     if(rgb!=null)pixels=new ScanSession.Pixels(rgb,width,height,ts,t,q,
                         f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,epoch,"cpu",false);
                 }
+            }catch(com.google.ar.core.exceptions.NotYetAvailableException ignored){
             }catch(RuntimeException e){Log.d(TAG,"CPU diagnostic image unavailable: "+e.getClass().getSimpleName());}
             if(pixels==null)pixels=renderer.diagnosticRgb(frame,c,ts,t,q,f,pp,size,epoch,cap);
             if(pixels==null)return;
