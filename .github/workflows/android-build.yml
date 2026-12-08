@@ -78,6 +78,9 @@ jobs:
               print(f"version={version}", file=out)
           PY
 
+      - name: Test reconstruction coordinate conversion
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
+
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
 
