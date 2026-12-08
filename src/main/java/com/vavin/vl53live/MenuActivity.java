@@ -44,9 +44,14 @@ public final class MenuActivity extends Activity {
         legacy.setTextColor(0xffeeeeee);
         legacy.setChecked(false);
         root.addView(legacy,new LinearLayout.LayoutParams(-1,-2));
+        CheckBox skip=new CheckBox(this);
+        skip.setText("Без объёмной ретопологии (сравнение)");
+        skip.setTextColor(0xffeeeeee);
+        root.addView(skip,new LinearLayout.LayoutParams(-1,-2));
         normal.setOnClickListener(v -> {
             Intent intent = new Intent(this, MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST, assist.isChecked());
+            intent.putExtra(MainActivity.EXTRA_SKIP_RETOPO,skip.isChecked());
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
             startActivity(intent);
         });
@@ -60,6 +65,18 @@ public final class MenuActivity extends Activity {
             startActivity(intent);
         });
         root.addView(surface,new LinearLayout.LayoutParams(-1,dp(64)));
+        Button diagnostic=new Button(this);
+        diagnostic.setAllCaps(false);
+        diagnostic.setText("Фотограмметрия / диагностика (экспорт ZIP)");
+        diagnostic.setOnClickListener(v->{
+            Intent intent=new Intent(this,MainActivity.class);
+            intent.putExtra(MainActivity.EXTRA_DIAGNOSTICS,true);
+            intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST,assist.isChecked());
+            intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
+            intent.putExtra(MainActivity.EXTRA_SKIP_RETOPO,skip.isChecked());
+            startActivity(intent);
+        });
+        root.addView(diagnostic,new LinearLayout.LayoutParams(-1,dp(64)));
         Button macro = new Button(this);
         macro.setAllCaps(false);
         macro.setText("Макросканирование");
@@ -72,6 +89,9 @@ public final class MenuActivity extends Activity {
         settings.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Настройки")
             .setItems(new String[]{"Смещение камеры относительно сенсора"},(d,i)->CalibrationSettings.show(this)).show());
         root.addView(settings,new LinearLayout.LayoutParams(-1,dp(52)));
-        setContentView(root);
+        ScrollView scroll=new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(root);
+        setContentView(scroll);
     }
 }

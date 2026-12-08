@@ -34,7 +34,15 @@ public final class MainActivity extends Activity {
     static final String EXTRA_NEURAL_ASSIST = "neural_assist";
     static final String EXTRA_LEGACY_TOF="legacy_tof";
     static final String EXTRA_SURFACE_ATLAS="surface_atlas";
-    private boolean neuralAssist,surfaceAtlasMode;
+    static final String EXTRA_DIAGNOSTICS="scan_diagnostics";
+    static final String EXTRA_SKIP_RETOPO="skip_retopology";
+    private boolean neuralAssist,surfaceAtlasMode,diagnostics,skipRetopo;
+    private final ScanSession sessionCapture=new ScanSession();
+    private Button sessionExport;
+    private TextView sessionLabel;
+    private final AtomicBoolean sessionSaving=new AtomicBoolean();
+    private volatile float[] finishPreview;
+    private float[] scanExtrinsics;
     private TextView neuralLabel;
     private volatile String neuralState = "Нейросеть: после завершения скана";
     private final CaptureResult.Key< int[]> infoKey = new CaptureResult.Key<> ("samsung.android.control.dofMultiInfo", int[].class);
@@ -139,12 +147,13 @@ public final class MainActivity extends Activity {
         final FloatBuffer vertices, coverageValues;
         final float[] correction,data,baseData,baseCoverage,referenceMesh,referencePoints,referenceNormals,coverageArray;
         volatile PhotoMesh.Baked photo;
+        float[] beforeRetopology;
         private static float[] repairPreview(float[] mesh,PlaneMap.View[] planes){
             float[] smooth=PlaneMap.constrain(MeshPolish.smooth(mesh,3),planes);
             return PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(smooth),2),planes);
         }
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
-                java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress) {
+                java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress, boolean skipRetopo, boolean diagnostics) {
             this.scan = scan;
             frames = s.frames;
             confirmed=s.confirmed;planeEpoch=s.planeEpoch;edgeRevision=s.edgeRevision;
@@ -190,7 +199,8 @@ public final class MainActivity extends Activity {
                 int retopoStart=assist==null?32:52;
                 progress.accept(retopoStart,"Объёмная ретопология");
                 raw=EdgeRefinement.clip(raw,null,s.planes).mesh;
-                data=FinalRetopology.build(raw,value->progress.accept(retopoStart+value*(70-retopoStart)/100,"Объёмная ретопология"));
+                if(diagnostics)beforeRetopology=raw.clone();
+                data=skipRetopo?raw:FinalRetopology.build(raw,value->progress.accept(retopoStart+value*(70-retopoStart)/100,"Объёмная ретопология"));
                 if(data.length==0)throw new IllegalStateException("Не удалось построить поверхность");
                 baseData=data;referenceMesh=data;referencePoints=s.xyz;referenceNormals=s.normals;
                 baseCoverage=new float[data.length/4];coverageArray=null;coverageValues=null;
@@ -302,7 +312,7 @@ public final class MainActivity extends Activity {
                         if (scanId != id) return;
                         MeshData made = new MeshData(id,snap,highQuality,rapid,meshData,
                             highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null,
-                            (percent,stage)->{if(highQuality)progress(id,percent,stage);});
+                            (percent,stage)->{if(highQuality)progress(id,percent,stage);},skipRetopo,diagnostics);
                         if (scanId == id) {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
@@ -380,6 +390,11 @@ public final class MainActivity extends Activity {
                 export.setVisibility(scanComplete ? View.VISIBLE: View.GONE);
                 export.setEnabled(scanComplete&&!processingFailed&&processingPercent>=100&&!meshBusy.get()&&!photoBusy.get()&&meshData!=null&&meshData.finalQuality);
             }
+            if(sessionExport!=null){
+                sessionExport.setVisibility(scanComplete?View.VISIBLE:View.GONE);
+                sessionExport.setEnabled(scanComplete&&!sessionSaving.get());
+            }
+            if(sessionLabel!=null)sessionLabel.setText(sessionCapture.status());
             ui.postDelayed(this, 220);
         }
     };
@@ -390,7 +405,10 @@ public final class MainActivity extends Activity {
         neuralAssist=!surfaceAtlasMode&&getIntent().getBooleanExtra(EXTRA_NEURAL_ASSIST,false);
         photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
-        map.setExtrinsics(new SensorExtrinsics(CalibrationSettings.load(this)));
+        diagnostics=getIntent().getBooleanExtra(EXTRA_DIAGNOSTICS,false);
+        skipRetopo=getIntent().getBooleanExtra(EXTRA_SKIP_RETOPO,false);
+        scanExtrinsics=CalibrationSettings.load(this);
+        map.setExtrinsics(new SensorExtrinsics(scanExtrinsics));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(0xff151515);
         getWindow().setNavigationBarColor(0xff151515);
@@ -492,6 +510,17 @@ public final class MainActivity extends Activity {
         processingBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         processingBar.setMax(100);processingPanel.addView(processingBar,new LinearLayout.LayoutParams(-1,dp(8)));
         processingPanel.setVisibility(View.GONE);footer.addView(processingPanel,new LinearLayout.LayoutParams(-1,-2));
+        if(diagnostics){
+            sessionLabel=label("Диагностика: RGB 0 • ToF 0",12,0xffdddddd);
+            sessionLabel.setGravity(Gravity.CENTER);
+            footer.addView(sessionLabel,new LinearLayout.LayoutParams(-1,-2));
+            sessionExport=new Button(this);
+            sessionExport.setAllCaps(false);
+            sessionExport.setText("Сохранить сессию (ZIP)");
+            sessionExport.setVisibility(View.GONE);
+            sessionExport.setOnClickListener(v->saveSession());
+            footer.addView(sessionExport,new LinearLayout.LayoutParams(-1,-2));
+        }
         footer.addView(actions, new LinearLayout.LayoutParams(- 1, - 2));
         start = button(actions, "Начать сканирование",() -> {
             if (scanning) requestFinishScan();
@@ -596,6 +625,8 @@ public final class MainActivity extends Activity {
             neuralState = "Нейросеть: после завершения скана";
             showPhotos = true;
             photos.clear();
+            finishPreview=null;
+            if(diagnostics)sessionCapture.reset();
             map.clear();
             gate.reset();
             overlaySafe = false;
@@ -629,6 +660,10 @@ public final class MainActivity extends Activity {
             anchorReset = true;
         }
         if (was) {
+            if(diagnostics){
+                MeshData preview=meshData;
+                finishPreview=preview!=null&&preview.scan==scanId?preview.data.clone():null;
+            }
             scanComplete = true;
             processingPercent=0;processingFailed=false;processingStage="Подготовка модели";
             setReview(true);
@@ -1129,6 +1164,7 @@ public final class MainActivity extends Activity {
     }
     private void integrate(DepthFrame f, StampedPose p, long delta) {
         if (!scanning || p.scan != scanId || f.timeNs <= lastIntegrated) return;
+        if(diagnostics)sessionCapture.depth(f,p.t,p.q,delta,poseEpoch,far,fov);
         if (imu.fastAt(f.timeNs)) {
             dropped++;
             return;
@@ -1255,7 +1291,9 @@ public final class MainActivity extends Activity {
             relative = anchor.getPose().inverse().compose(c.getPose());
         }
         float[] t = relative.getTranslation(), q = relative.getRotationQuaternion();
-        if (!photos.needed(t, q, ts) || ts - lastPhotoTry < 150_000_000L) return;
+        boolean textureNeeded=photos.needed(t,q,ts);
+        boolean recordNeeded=diagnostics&&sessionCapture.needsPhoto(t,q,ts);
+        if ((!textureNeeded&&!recordNeeded) || ts - lastPhotoTry < 150_000_000L) return;
         lastPhotoTry = ts;
         CameraIntrinsics intr = c.getImageIntrinsics();
         int[] size = intr.getImageDimensions();
@@ -1264,11 +1302,15 @@ public final class MainActivity extends Activity {
         float sx = PhotoMesh.W / (float) size[0], sy = PhotoMesh.H / (float) size[1];
         int[] rgb = null;
         boolean cpu = false;
+        ScanSession.Rgb record=null;
         try (Image im = frame.acquireCameraImage()) {
             if ((im.getTimestamp() == ts || im.getTimestamp() == frame.getTimestamp()) && size[0] == im.getWidth() && size[1]
                 == im.getHeight()) {
-                rgb = PhotoCapture.rgb(im);
-                cpu = rgb != null;
+                if(recordNeeded)record=ScanSession.capture(im,ts,t,q,f,pp,poseEpoch);
+                if(textureNeeded){
+                    rgb = PhotoCapture.rgb(im);
+                    cpu = rgb != null;
+                }
             }
         }
         catch (com.google.ar.core.exceptions.NotYetAvailableException ignored) {
@@ -1276,6 +1318,12 @@ public final class MainActivity extends Activity {
         catch (RuntimeException e) {
             Log.d(TAG, "CPU image unavailable: " + e.getClass().getSimpleName());
         }
+        if(record!=null){
+            synchronized(pairing){
+                if(scanning&&scanId==id)sessionCapture.photo(record);
+            }
+        }
+        if(!textureNeeded)return;
         // координаты берём из реального кадра камеры, а не из экранной проекции.
         if (rgb == null) try {
             rgb = renderer.cameraRgb(frame);
@@ -1772,6 +1820,40 @@ public final class MainActivity extends Activity {
         finally {
             if (bmp != null) bmp.recycle();
         }
+    }
+    private void saveSession(){
+        if(scanning||!scanComplete||!sessionSaving.compareAndSet(false,true))return;
+        final ScanSession.Snapshot recorded=sessionCapture.snapshot();
+        final float[] preview=finishPreview;
+        final MeshData m=meshData;
+        final boolean finalReady=m!=null&&m.scan==scanId&&m.finalQuality;
+        final float[] before=finalReady?m.beforeRetopology:null;
+        final float[] after=finalReady?m.data:null;
+        final float[] extrinsics=scanExtrinsics.clone();
+        final boolean legacy=ZoneGeometry.legacy();
+        new Thread(()->{
+            Uri uri=null;
+            try{
+                ScanMap.Snapshot cloud=map.snapshot();
+                ContentValues v=new ContentValues();
+                v.put(MediaStore.Downloads.DISPLAY_NAME,"S25_scan_"+System.currentTimeMillis()+".zip");
+                v.put(MediaStore.Downloads.MIME_TYPE,"application/zip");
+                v.put(MediaStore.Downloads.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.Downloads.IS_PENDING,1);
+                uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);
+                if(uri==null)throw new IOException("MediaStore ZIP");
+                try(OutputStream out=getContentResolver().openOutputStream(uri)){
+                    if(out==null)throw new IOException("ZIP output stream");
+                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after);
+                }
+                ContentValues ready=new ContentValues();ready.put(MediaStore.Downloads.IS_PENDING,0);
+                getContentResolver().update(uri,ready,null,null);
+                ui.post(()->Toast.makeText(this,"Сессия ZIP сохранена в Загрузки",Toast.LENGTH_LONG).show());
+            }catch(Exception e){
+                if(uri!=null)getContentResolver().delete(uri,null,null);
+                ui.post(()->Toast.makeText(this,"Экспорт сессии: "+e.getMessage(),Toast.LENGTH_LONG).show());
+            }finally{sessionSaving.set(false);}
+        },"session-export").start();
     }
     // экспортируем подтверждённую финальную сетку, а не оптимистичный предпросмотр.
     private void save() {
