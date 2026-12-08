@@ -70,12 +70,23 @@ public final class MenuActivity extends Activity {
         refine.setTextColor(0xffeeeeee);
         refine.setChecked(true);
         root.addView(refine,new LinearLayout.LayoutParams(-1,-2));
+        TextView rgbTitle=new TextView(this);
+        rgbTitle.setText("RGB для фотограмметрии (максимум)");
+        rgbTitle.setTextColor(0xffeeeeee);
+        root.addView(rgbTitle);
+        Spinner rgbSize=new Spinner(this);
+        ArrayAdapter<String> sizes=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,
+            new String[]{"512 px — быстро","960 px — баланс","1280 px — детали"});
+        sizes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        rgbSize.setAdapter(sizes);rgbSize.setSelection(1);
+        root.addView(rgbSize,new LinearLayout.LayoutParams(-1,-2));
         Button diagnostic=new Button(this);
         diagnostic.setAllCaps(false);
         diagnostic.setText("Фотограмметрия / диагностика (экспорт ZIP)");
         diagnostic.setOnClickListener(v->{
             Intent intent=new Intent(this,MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_DIAGNOSTICS,true);
+            intent.putExtra(MainActivity.EXTRA_RGB_WIDTH,new int[]{512,960,1280}[rgbSize.getSelectedItemPosition()]);
             intent.putExtra(MainActivity.EXTRA_SPARSE_REFINEMENT,refine.isChecked());
             intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST,assist.isChecked());
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());

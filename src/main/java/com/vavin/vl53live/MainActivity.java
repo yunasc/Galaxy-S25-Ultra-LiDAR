@@ -37,7 +37,15 @@ public final class MainActivity extends Activity {
     static final String EXTRA_DIAGNOSTICS="scan_diagnostics";
     static final String EXTRA_SKIP_RETOPO="skip_retopology";
     static final String EXTRA_SPARSE_REFINEMENT="sparse_refinement";
+    static final String EXTRA_RGB_WIDTH="rgb_width";
     private boolean sparseRefinement;
+    private int rgbWidth=960;
+    private final CaptureBudget captureBudget=new CaptureBudget();
+    private final AtomicBoolean diagnosticBusy=new AtomicBoolean();
+    private final ExecutorService diagnosticWorker=Executors.newSingleThreadExecutor(r->new Thread(()->{
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        r.run();
+    },"diagnostic-rgb"));
     private boolean neuralAssist,surfaceAtlasMode,diagnostics,skipRetopo;
     private final ScanSession sessionCapture=new ScanSession();
     private Button sessionExport;
@@ -302,7 +310,7 @@ public final class MainActivity extends Activity {
             long now = SystemClock.elapsedRealtime();
             int interval = rapid ? MeshUpdatePolicy.intervalMs(s.confirmed): Math.max(650,
                 MeshUpdatePolicy.intervalMs(s.confirmed));
-            if ((scanning || highQuality) && (highQuality || s.confirmed > 0 || s.pending >= 12) && changed && (highQuality || now
+            if ((!highQuality || !diagnosticBusy.get()) && (scanning || highQuality) && (highQuality || s.confirmed > 0 || s.pending >= 12) && changed && (highQuality || now
                 - lastMeshBuild >= interval) && meshBusy.compareAndSet(false, true)) {
                 lastMeshBuild = now;
                 meshWorker.execute(() -> {
@@ -344,7 +352,7 @@ public final class MainActivity extends Activity {
                 );
             }
             if (scanComplete && old != null && old.scan == id && old.finalQuality && old.count > 0 && photoAttempt != old
-                && !meshBusy.get() && photoBusy.compareAndSet(false, true)) {
+                && !meshBusy.get() && !diagnosticBusy.get() && photoBusy.compareAndSet(false, true)) {
                 photoAttempt = old;
                 ArrayList<PhotoMesh.Frame> images=PhotoMesh.select(photos.snapshot(),PhotoMesh.MAX);
                 meshWorker.execute(() -> {
@@ -394,9 +402,9 @@ public final class MainActivity extends Activity {
             }
             if(sessionExport!=null){
                 sessionExport.setVisibility(scanComplete?View.VISIBLE:View.GONE);
-                sessionExport.setEnabled(scanComplete&&!sessionSaving.get());
+                sessionExport.setEnabled(scanComplete&&!sessionSaving.get()&&!diagnosticBusy.get());
             }
-            if(sessionLabel!=null)sessionLabel.setText(sessionCapture.status());
+            if(sessionLabel!=null)sessionLabel.setText(sessionCapture.status()+" • "+captureBudget.width()+" px"+(diagnosticBusy.get()?" • RGB…":""));
             ui.postDelayed(this, 220);
         }
     };
@@ -409,6 +417,8 @@ public final class MainActivity extends Activity {
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         diagnostics=getIntent().getBooleanExtra(EXTRA_DIAGNOSTICS,false);
         sparseRefinement=diagnostics&&getIntent().getBooleanExtra(EXTRA_SPARSE_REFINEMENT,false);
+        rgbWidth=getIntent().getIntExtra(EXTRA_RGB_WIDTH,960);
+        captureBudget.reset(rgbWidth);
         skipRetopo=getIntent().getBooleanExtra(EXTRA_SKIP_RETOPO,false);
         scanExtrinsics=CalibrationSettings.load(this);
         map.setExtrinsics(new SensorExtrinsics(scanExtrinsics));
@@ -607,7 +617,7 @@ public final class MainActivity extends Activity {
     }
     // каждый новый скан начинает с чистой карты, очередей и истории поз.
     private void beginScan() {
-        if (!arRunning || afSwitching || !tracking.equals("TRACKING") || lastDof == 0 || SystemClock.elapsedRealtime()
+        if (diagnosticBusy.get() || !arRunning || afSwitching || !tracking.equals("TRACKING") || lastDof == 0 || SystemClock.elapsedRealtime()
             - lastDof > 1500) {
             Toast.makeText(this, "Дождись TRACKING и свежих DOF", Toast.LENGTH_SHORT).show();
             return;
@@ -629,7 +639,7 @@ public final class MainActivity extends Activity {
             showPhotos = true;
             photos.clear();
             finishPreview=null;
-            if(diagnostics)sessionCapture.reset();
+            if(diagnostics){sessionCapture.reset();captureBudget.reset(rgbWidth);}
             map.clear();
             gate.reset();
             overlaySafe = false;
@@ -1296,9 +1306,12 @@ public final class MainActivity extends Activity {
             photoEpoch=poseEpoch;
         }
         float[] t = relative.getTranslation(), q = relative.getRotationQuaternion();
+        if(diagnostics){
+            captureDiagnostic(frame,renderer,c,id,photoEpoch,ts,t,q);
+            return;
+        }
         boolean textureNeeded=photos.needed(t,q,ts);
-        boolean recordNeeded=diagnostics&&sessionCapture.needsPhoto(t,q,ts);
-        if ((!textureNeeded&&!recordNeeded) || ts - lastPhotoTry < 150_000_000L) return;
+        if (!textureNeeded || ts-lastPhotoTry<150_000_000L)return;
         lastPhotoTry = ts;
         CameraIntrinsics intr = c.getImageIntrinsics();
         int[] size = intr.getImageDimensions();
@@ -1307,15 +1320,11 @@ public final class MainActivity extends Activity {
         float sx = PhotoMesh.W / (float) size[0], sy = PhotoMesh.H / (float) size[1];
         int[] rgb = null;
         boolean cpu = false;
-        ScanSession.Rgb record=null;
         try (Image im = frame.acquireCameraImage()) {
             if ((im.getTimestamp() == ts || im.getTimestamp() == frame.getTimestamp()) && size[0] == im.getWidth() && size[1]
                 == im.getHeight()) {
-                if(recordNeeded)record=ScanSession.capture(im,ts,t,q,f,pp,photoEpoch);
-                if(textureNeeded){
-                    rgb = PhotoCapture.rgb(im);
-                    cpu = rgb != null;
-                }
+                rgb = PhotoCapture.rgb(im);
+                cpu = rgb != null;
             }
         }
         catch (com.google.ar.core.exceptions.NotYetAvailableException ignored) {
@@ -1323,30 +1332,9 @@ public final class MainActivity extends Activity {
         catch (RuntimeException e) {
             Log.d(TAG, "CPU image unavailable: " + e.getClass().getSimpleName());
         }
-        // Diagnostic GPU readback is cropped to the valid overlap of CPU and GPU.
-        // Never stretch clamped texture borders or pretend upsampled pixels are native.
-        if(recordNeeded&&record==null){
-            try {
-                record=renderer.diagnosticRgb(frame,c,ts,t,q,f,pp,size,photoEpoch);
-            } catch(RuntimeException e) {
-                Log.w(TAG,"Calibrated diagnostic GPU capture",e);
-            }
-        }
-        if (rgb == null && textureNeeded) try {
-            rgb = renderer.cameraRgb(frame);
-        }
-        catch (RuntimeException e) {
-            Log.w(TAG, "GPU RGB capture", e);
-        }
-        if(recordNeeded){
-            synchronized(pairing){
-                if(scanning&&scanId==id&&poseEpoch==photoEpoch){
-                    if(record!=null)sessionCapture.photo(record);
-                    else sessionCapture.photoMiss();
-                }
-            }
-        }
-        if(!textureNeeded)return;
+        if(rgb==null)try{
+            rgb=renderer.cameraRgb(frame);
+        }catch(RuntimeException e){Log.w(TAG,"GPU RGB capture",e);}
         if (rgb == null) {
             photoMiss++;
             photoState = "Не удалось получить RGB";
@@ -1358,6 +1346,70 @@ public final class MainActivity extends Activity {
                 if (cpu) photoCpu++;
                 else photoGpu++;
                 photoState = "RGB: " + photos.size();
+            }
+        }
+    }
+    /** Diagnostic mode uses a single calibrated capture for JPEG and texture keyframes.
+     * Only acquisition and bulk readback run on GL; no JPEG or resampling on that thread. */
+    private void captureDiagnostic(Frame frame,ArRenderer renderer,com.google.ar.core.Camera c,
+            int id,int epoch,long ts,float[] t,float[] q){
+        if(!sessionCapture.needsPhoto(t,q,ts))return;
+        if(!captureBudget.tryStart(ts,diagnosticBusy.get()))return;
+        if(!diagnosticBusy.compareAndSet(false,true))return;
+        long startNs=System.nanoTime();
+        ScanSession.Pixels pixels=null;
+        boolean handedOff=false;
+        try{
+            CameraIntrinsics intr=c.getImageIntrinsics();
+            int[] size=intr.getImageDimensions();
+            if(size[0]<=0||size[1]<=0)return;
+            float[] f=intr.getFocalLength(),pp=intr.getPrincipalPoint();
+            int cap=captureBudget.width();
+            try(Image im=frame.acquireCameraImage()){
+                if((im.getTimestamp()==ts||im.getTimestamp()==frame.getTimestamp())
+                        &&im.getWidth()==size[0]&&im.getHeight()==size[1]){
+                    int width=Math.min(cap,size[0]),height=Math.max(1,Math.round(size[1]*(width/(float)size[0])));
+                    float sx=width/(float)size[0],sy=height/(float)size[1];
+                    int[] rgb=PhotoCapture.rgb(im,width,height);
+                    if(rgb!=null)pixels=new ScanSession.Pixels(rgb,width,height,ts,t,q,
+                        f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,epoch,"cpu",false);
+                }
+            }catch(com.google.ar.core.exceptions.NotYetAvailableException ignored){
+            }catch(RuntimeException e){Log.d(TAG,"CPU diagnostic image unavailable: "+e.getClass().getSimpleName());}
+            if(pixels==null)pixels=renderer.diagnosticRgb(frame,c,ts,t,q,f,pp,size,epoch,cap);
+            if(pixels==null)return;
+            final ScanSession.Pixels captured=pixels;
+            synchronized(pairing){
+                if(!scanning||scanId!=id||poseEpoch!=epoch)return;
+                // Once accepted, finishing the scan must not discard this keyframe.
+                captureBudget.captureFinished(System.nanoTime()-startNs,true);
+                diagnosticWorker.execute(()->{
+                    long encodeStart=System.nanoTime();
+                    try{
+                        captured.toArgb();
+                        ScanSession.Rgb record=captured.encode();
+                        PhotoMesh.Frame texture=captured.texture();
+                        if(scanId==id){
+                            if(record!=null)sessionCapture.photo(record);
+                            else sessionCapture.photoMiss();
+                            if(photos.needed(captured.t,captured.q,captured.ts))photos.add(texture);
+                        }
+                    }catch(RuntimeException e){
+                        if(scanId==id)sessionCapture.photoMiss();
+                        Log.w(TAG,"Diagnostic RGB worker",e);
+                    }finally{
+                        captureBudget.workerFinished(System.nanoTime()-encodeStart);
+                        diagnosticBusy.set(false);
+                    }
+                });
+                handedOff=true;
+            }
+        }catch(RuntimeException e){Log.w(TAG,"Diagnostic capture",e);}
+        finally{
+            if(!handedOff){
+                captureBudget.captureFinished(System.nanoTime()-startNs,false);
+                if(scanId==id)sessionCapture.photoMiss();
+                diagnosticBusy.set(false);
             }
         }
     }
@@ -1501,25 +1553,26 @@ public final class MainActivity extends Activity {
                 failure("AR frame", e);
             }
         }
-        private ScanSession.Rgb diagnosticRgb(Frame frame,com.google.ar.core.Camera camera,long ts,
-                float[] t,float[] q,float[] f,float[] pp,int[] size,int epoch){
+        private ScanSession.Pixels diagnosticRgb(Frame frame,com.google.ar.core.Camera camera,long ts,
+                float[] t,float[] q,float[] f,float[] pp,int[] size,int epoch,int cap){
             // Find the maximal centered axis-aligned CPU-image rectangle whose four
             // corners lie in the GPU texture. UV mapping is affine for this API.
             FloatBuffer uvIn=buffer(0,0,1,0,0,1,1,1),uvOut=buffer(0,0,0,0,0,0,0,0);
             frame.transformCoordinates2d(Coordinates2d.IMAGE_NORMALIZED,uvIn,Coordinates2d.TEXTURE_NORMALIZED,uvOut);
             float[] corners=new float[8];uvOut.position(0);uvOut.get(corners);
             int[] textureSize=camera.getTextureIntrinsics().getImageDimensions();
-            RgbCrop crop=RgbCrop.calculate(corners,size[0],size[1],textureSize[0],textureSize[1],1280);
+            RgbCrop crop=RgbCrop.calculate(corners,size[0],size[1],textureSize[0],textureSize[1],cap);
             if(crop==null)return null;
-            int[] pixels=cameraRgb(frame,crop.width,crop.height,crop.left,crop.top,crop.right,crop.bottom);
-            return ScanSession.captureCalibrated(pixels,crop.width,crop.height,ts,t,q,
+            int[] pixels=cameraRgb(frame,crop.width,crop.height,crop.left,crop.top,crop.right,crop.bottom,true);
+            if(pixels==null)return null;
+            return new ScanSession.Pixels(pixels,crop.width,crop.height,ts,t,q,
                 crop.fx(f[0],size[0]),crop.fy(f[1],size[1]),crop.cx(pp[0],size[0]),crop.cy(pp[1],size[1]),
-                epoch,"gpu-cropped");
+                epoch,"gpu-cropped",true);
         }
         private int[] cameraRgb(Frame frame) {
-            return cameraRgb(frame,PhotoMesh.W,PhotoMesh.H,0,0,1,1);
+            return cameraRgb(frame,PhotoMesh.W,PhotoMesh.H,0,0,1,1,false);
         }
-        private int[] cameraRgb(Frame frame,int width,int height,float left,float top,float right,float bottom) {
+        private int[] cameraRgb(Frame frame,int width,int height,float left,float top,float right,float bottom,boolean rawRgba) {
             if (frame.getTimestamp() == 0 || pa < 0 || uv < 0 || colorMode < 0) return null;
             int[] prior = new int[1];
             GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prior, 0);
@@ -1531,7 +1584,7 @@ public final class MainActivity extends Activity {
                 }
                 if (photoFbo == 0) {
                     photoWidth=width;photoHeight=height;
-                    rgbRead=ByteBuffer.allocateDirect(width*height*4);
+                    rgbRead=ByteBuffer.allocateDirect(width*height*4).order(ByteOrder.nativeOrder());
                     int[] ids = new int[1];
                     GLES20.glGenTextures(1, ids, 0);
                     photoTarget = ids[0];
@@ -1582,11 +1635,8 @@ public final class MainActivity extends Activity {
                 }
                 rgbRead.position(0);
                 int[] out = new int[width * height];
-                for (int i = 0; i < out.length; i++) {
-                    int r = rgbRead.get() & 255, g = rgbRead.get() & 255, b = rgbRead.get() & 255;
-                    rgbRead.get();
-                    out[i] = 0xff000000 |(r << 16) |(g << 8) | b;
-                }
+                rgbRead.asIntBuffer().get(out);
+                if(!rawRgba)RgbPixels.toArgb(out,ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN);
                 return out;
             }
             finally {
@@ -1795,6 +1845,7 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(refresh);
         fusion.shutdownNow();
         meshWorker.shutdownNow();
+        diagnosticWorker.shutdownNow();
         sceneAdvisor.close();
         worker.post(() -> {
             if (ar != null) {
@@ -1865,8 +1916,9 @@ public final class MainActivity extends Activity {
         }
     }
     private void saveSession(){
-        if(scanning||!scanComplete||!sessionSaving.compareAndSet(false,true))return;
+        if(scanning||!scanComplete||diagnosticBusy.get()||!sessionSaving.compareAndSet(false,true))return;
         final ScanSession.Snapshot recorded=sessionCapture.snapshot();
+        final String performance=captureBudget.report();
         final float[] preview=finishPreview;
         final MeshData m=meshData;
         final boolean finalReady=m!=null&&m.scan==scanId&&m.finalQuality;
@@ -1889,7 +1941,7 @@ public final class MainActivity extends Activity {
                 if(uri==null)throw new IOException("MediaStore ZIP");
                 try(OutputStream out=getContentResolver().openOutputStream(uri)){
                     if(out==null)throw new IOException("ZIP output stream");
-                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement);
+                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement,performance);
                 }
                 ContentValues ready=new ContentValues();ready.put(MediaStore.Downloads.IS_PENDING,0);
                 getContentResolver().update(uri,ready,null,null);
