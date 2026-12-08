@@ -13,7 +13,7 @@ final class ScanSession {
     private static final int MAX_RGB=180, MAX_DEPTH=20000, MAX_WIDTH=1280, MAX_BYTES=64*1024*1024;
     private final ArrayList<Rgb> rgb=new ArrayList<>();
     private final ArrayList<Depth> depth=new ArrayList<>();
-    private int bytes, rgbDropped, depthDropped;
+    private int bytes, rgbDropped, depthDropped, rgbMissed;
 
     static final class Rgb {
         final long ts;
@@ -21,9 +21,10 @@ final class ScanSession {
         final int width,height,epoch;
         final float fx,fy,cx,cy;
         final byte[] jpeg;
-        Rgb(long ts,float[] t,float[] q,int w,int h,int epoch,float fx,float fy,float cx,float cy,byte[] jpeg){
+        final String source;
+        Rgb(long ts,float[] t,float[] q,int w,int h,int epoch,float fx,float fy,float cx,float cy,byte[] jpeg,String source){
             this.ts=ts;this.t=t.clone();this.q=q.clone();width=w;height=h;this.epoch=epoch;
-            this.fx=fx;this.fy=fy;this.cx=cx;this.cy=cy;this.jpeg=jpeg;
+            this.fx=fx;this.fy=fy;this.cx=cx;this.cy=cy;this.jpeg=jpeg;this.source=source;
         }
         String name(){return "rgb/"+ts+".jpg";}
     }
@@ -38,7 +39,7 @@ final class ScanSession {
             this.delta=delta;this.epoch=epoch;this.far=far;this.fov=fov;
         }
     }
-    synchronized void reset(){rgb.clear();depth.clear();bytes=rgbDropped=depthDropped=0;}
+    synchronized void reset(){rgb.clear();depth.clear();bytes=rgbDropped=depthDropped=rgbMissed=0;}
     synchronized boolean needsPhoto(float[] t,float[] q,long ts){
         if(rgb.size()>=MAX_RGB||bytes>=MAX_BYTES)return false;
         if(rgb.isEmpty())return true;
@@ -48,14 +49,16 @@ final class ScanSession {
     static Rgb capture(Image im,long ts,float[] t,float[] q,float[] f,float[] pp,int epoch){
         int sw=im.getWidth(),sh=im.getHeight();
         int w=Math.min(MAX_WIDTH,sw),h=Math.max(1,Math.round(sh*(w/(float)sw)));
-        int[] pixels=PhotoCapture.rgb(im,w,h);
+        return capturePixels(PhotoCapture.rgb(im,w,h),w,h,sw,sh,ts,t,q,f,pp,epoch,"cpu");
+    }
+    static Rgb capturePixels(int[] pixels,int w,int h,int sw,int sh,long ts,float[] t,float[] q,float[] f,float[] pp,int epoch,String source){
         if(pixels==null)return null;
         Bitmap bmp=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888);
         try{
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             if(!bmp.compress(Bitmap.CompressFormat.JPEG,95,out))return null;
             float sx=w/(float)sw,sy=h/(float)sh;
-            return new Rgb(ts,t,q,w,h,epoch,f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,out.toByteArray());
+            return new Rgb(ts,t,q,w,h,epoch,f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,out.toByteArray(),source);
         }finally{bmp.recycle();}
     }
     synchronized void photo(Rgb f){
@@ -67,7 +70,8 @@ final class ScanSession {
         if(depth.size()>=MAX_DEPTH){depthDropped++;return;}
         depth.add(new Depth(f,t,q,delta,epoch,far,fov));
     }
-    synchronized String status(){return "Диагностика: RGB "+rgb.size()+"/"+MAX_RGB+" • ToF "+depth.size()+"/"+MAX_DEPTH;}
+    synchronized void photoMiss(){rgbMissed++;}
+    synchronized String status(){return "Диагностика: RGB "+rgb.size()+"/"+MAX_RGB+" • ToF "+depth.size()+"/"+MAX_DEPTH+" • пропуски RGB "+rgbMissed;}
     synchronized Snapshot snapshot(){return new Snapshot(new ArrayList<>(rgb),new ArrayList<>(depth),rgbDropped,depthDropped);}
     static final class Snapshot {
         final List<Rgb> images;final List<Depth> depths;final int rgbDropped,depthDropped;
@@ -94,10 +98,10 @@ final class ScanSession {
                         +"\"rgb_limit_rejections\":"+rgbDropped+",\"depth_limit_rejections\":"+depthDropped+"}\n");
                 });
                 entry(zip,"rgb.csv",w->{
-                    w.write("image,timestamp_ns,epoch,width,height,fx,fy,cx,cy,x_m,y_m,z_m,qx,qy,qz,qw\n");
+                    w.write("image,timestamp_ns,epoch,width,height,fx,fy,cx,cy,x_m,y_m,z_m,qx,qy,qz,qw,source\n");
                     for(Rgb f:images){
                         w.write(f.name()+","+f.ts+","+f.epoch+","+f.width+","+f.height+","+f.fx+","+f.fy+","+f.cx+","+f.cy);
-                        values(w,f.t);values(w,f.q);w.write("\n");
+                        values(w,f.t);values(w,f.q);w.write(","+f.source+"\n");
                     }
                 });
                 entry(zip,"tof.csv",w->{

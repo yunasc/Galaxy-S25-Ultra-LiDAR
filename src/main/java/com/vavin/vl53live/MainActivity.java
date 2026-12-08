@@ -1320,19 +1320,30 @@ public final class MainActivity extends Activity {
         catch (RuntimeException e) {
             Log.d(TAG, "CPU image unavailable: " + e.getClass().getSimpleName());
         }
-        if(record!=null){
-            synchronized(pairing){
-                if(scanning&&scanId==id&&poseEpoch==photoEpoch)sessionCapture.photo(record);
-            }
-        }
-        if(!textureNeeded)return;
-        // координаты берём из реального кадра камеры, а не из экранной проекции.
-        if (rgb == null) try {
+        // Shared camera may not expose CPU images; use calibrated GPU readback.
+        if (rgb == null && (textureNeeded || (recordNeeded && record==null))) try {
             rgb = renderer.cameraRgb(frame);
         }
         catch (RuntimeException e) {
             Log.w(TAG, "GPU RGB capture", e);
         }
+        if(recordNeeded&&record==null&&rgb!=null){
+            try {
+                record=ScanSession.capturePixels(rgb,PhotoMesh.W,PhotoMesh.H,size[0],size[1],ts,t,q,f,pp,photoEpoch,
+                    cpu?"cpu":"gpu");
+            } catch(RuntimeException e) {
+                Log.w(TAG,"Diagnostic JPEG capture",e);
+            }
+        }
+        if(recordNeeded){
+            synchronized(pairing){
+                if(scanning&&scanId==id&&poseEpoch==photoEpoch){
+                    if(record!=null)sessionCapture.photo(record);
+                    else sessionCapture.photoMiss();
+                }
+            }
+        }
+        if(!textureNeeded)return;
         if (rgb == null) {
             photoMiss++;
             photoState = "Не удалось получить RGB";
