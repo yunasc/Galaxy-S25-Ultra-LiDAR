@@ -36,6 +36,8 @@ public final class MainActivity extends Activity {
     static final String EXTRA_SURFACE_ATLAS="surface_atlas";
     static final String EXTRA_DIAGNOSTICS="scan_diagnostics";
     static final String EXTRA_SKIP_RETOPO="skip_retopology";
+    static final String EXTRA_SPARSE_REFINEMENT="sparse_refinement";
+    private boolean sparseRefinement;
     private boolean neuralAssist,surfaceAtlasMode,diagnostics,skipRetopo;
     private final ScanSession sessionCapture=new ScanSession();
     private Button sessionExport;
@@ -406,6 +408,7 @@ public final class MainActivity extends Activity {
         photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         diagnostics=getIntent().getBooleanExtra(EXTRA_DIAGNOSTICS,false);
+        sparseRefinement=diagnostics&&getIntent().getBooleanExtra(EXTRA_SPARSE_REFINEMENT,false);
         skipRetopo=getIntent().getBooleanExtra(EXTRA_SKIP_RETOPO,false);
         scanExtrinsics=CalibrationSettings.load(this);
         map.setExtrinsics(new SensorExtrinsics(scanExtrinsics));
@@ -1871,6 +1874,8 @@ public final class MainActivity extends Activity {
         final float[] after=finalReady?m.data:null;
         final float[] extrinsics=scanExtrinsics.clone();
         final boolean legacy=ZoneGeometry.legacy();
+        if(sparseRefinement&&recorded.images.size()>=3)
+            Toast.makeText(this,"Оптимизация поз и экспорт сессии…",Toast.LENGTH_LONG).show();
         new Thread(()->{
             Uri uri=null;
             try{
@@ -1884,7 +1889,7 @@ public final class MainActivity extends Activity {
                 if(uri==null)throw new IOException("MediaStore ZIP");
                 try(OutputStream out=getContentResolver().openOutputStream(uri)){
                     if(out==null)throw new IOException("ZIP output stream");
-                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after);
+                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement);
                 }
                 ContentValues ready=new ContentValues();ready.put(MediaStore.Downloads.IS_PENDING,0);
                 getContentResolver().update(uri,ready,null,null);

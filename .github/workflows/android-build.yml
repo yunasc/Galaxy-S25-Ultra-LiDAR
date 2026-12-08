@@ -78,6 +78,13 @@ jobs:
               print(f"version={version}", file=out)
           PY
 
+      - name: Test calibrated crop and sparse bundle geometry
+        run: |
+          classes=$(mktemp -d)
+          base=src/main/java/com/vavin/vl53live
+          javac -d "$classes" "$base/RgbCrop.java" "$base/SparseBundle.java" tests/ReconstructionRegression.java
+          java -cp "$classes" com.vavin.vl53live.ReconstructionRegression
+
       - name: Test reconstruction coordinate conversion
         run: python3 -m unittest discover -s tools -p 'test_*.py'
 

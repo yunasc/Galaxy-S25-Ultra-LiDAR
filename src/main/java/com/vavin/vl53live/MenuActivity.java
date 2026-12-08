@@ -65,12 +65,18 @@ public final class MenuActivity extends Activity {
             startActivity(intent);
         });
         root.addView(surface,new LinearLayout.LayoutParams(-1,dp(64)));
+        CheckBox refine=new CheckBox(this);
+        refine.setText("Уточнять позы RGB при экспорте (эксперимент)");
+        refine.setTextColor(0xffeeeeee);
+        refine.setChecked(true);
+        root.addView(refine,new LinearLayout.LayoutParams(-1,-2));
         Button diagnostic=new Button(this);
         diagnostic.setAllCaps(false);
         diagnostic.setText("Фотограмметрия / диагностика (экспорт ZIP)");
         diagnostic.setOnClickListener(v->{
             Intent intent=new Intent(this,MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_DIAGNOSTICS,true);
+            intent.putExtra(MainActivity.EXTRA_SPARSE_REFINEMENT,refine.isChecked());
             intent.putExtra(MainActivity.EXTRA_NEURAL_ASSIST,assist.isChecked());
             intent.putExtra(MainActivity.EXTRA_LEGACY_TOF,legacy.isChecked());
             intent.putExtra(MainActivity.EXTRA_SKIP_RETOPO,skip.isChecked());

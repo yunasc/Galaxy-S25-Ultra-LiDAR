@@ -90,7 +90,7 @@ final class ScanSession {
         }
         private static void values(Writer w,float[] v)throws IOException{for(float x:v)w.write(","+x);}
         void write(OutputStream out,float[] extrinsics,boolean legacy,boolean atlas,boolean neural,boolean skip,
-                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after)throws IOException{
+                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after,boolean refine)throws IOException{
             try(ZipOutputStream zip=new ZipOutputStream(out)){
                 entry(zip,"metadata.json",w->{
                     w.write("{\"schema\":1,\"rgb_pose\":\"ARCore physical camera-to-anchor, xyzw, metres\","
@@ -126,6 +126,21 @@ final class ScanSession {
                 if(preview!=null&&preview.length>0)entry(zip,"reference/live.obj",w->MeshExport.obj(w,preview));
                 if(before!=null&&before.length>0)entry(zip,"reference/pre_retopology.obj",w->MeshExport.obj(w,before));
                 if(after!=null&&after.length>0)entry(zip,"reference/final.obj",w->MeshExport.obj(w,after));
+                if(refine){
+                    SparseReconstruction.Output result=null;
+                    String failure=null;
+                    try{result=SparseReconstruction.run(images);}
+                    catch(RuntimeException|LinkageError e){failure=e.getClass().getSimpleName()+": "+e.getMessage();}
+                    if(result!=null){
+                        SparseReconstruction.Output r=result;
+                        entry(zip,"sparse/poses.csv",r::poses);
+                        entry(zip,"sparse/cloud.ply",r::ply);
+                        entry(zip,"sparse/report.txt",r::report);
+                    }else{
+                        String message=failure;
+                        entry(zip,"sparse/report.txt",w->w.write("Sparse refinement unavailable: "+message+"\n"));
+                    }
+                }
             }
         }
     }
