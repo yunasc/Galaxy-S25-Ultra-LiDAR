@@ -28,6 +28,30 @@ final class ScanSession {
         }
         String name(){return "rgb/"+ts+".jpg";}
     }
+    static final class Pixels {
+        final int[] pixels;
+        final int width,height,epoch;
+        final long ts;
+        final float[] t,q;
+        final float fx,fy,cx,cy;
+        final String source;
+        boolean rawRgba;
+        Pixels(int[] pixels,int width,int height,long ts,float[] t,float[] q,
+                float fx,float fy,float cx,float cy,int epoch,String source,boolean rawRgba){
+            this.pixels=pixels;this.width=width;this.height=height;this.ts=ts;this.t=t.clone();this.q=q.clone();
+            this.fx=fx;this.fy=fy;this.cx=cx;this.cy=cy;this.epoch=epoch;this.source=source;this.rawRgba=rawRgba;
+        }
+        void toArgb(){
+            if(rawRgba){RgbPixels.toArgb(pixels,java.nio.ByteOrder.nativeOrder()==java.nio.ByteOrder.LITTLE_ENDIAN);rawRgba=false;}
+        }
+        Rgb encode(){return captureCalibrated(pixels,width,height,ts,t,q,fx,fy,cx,cy,epoch,source);}
+        PhotoMesh.Frame texture(){
+            int w=PhotoMesh.W,h=PhotoMesh.H;
+            float sx=w/(float)width,sy=h/(float)height;
+            int[] small=RgbPixels.resize(pixels,width,height,w,h);
+            return new PhotoMesh.Frame(ts,t,q,fx*sx,fy*sy,(cx+.5f)*sx-.5f,(cy+.5f)*sy-.5f,small);
+        }
+    }
     static final class Depth {
         final long ts,delta;
         final int[] mm,flags;
@@ -90,7 +114,7 @@ final class ScanSession {
         }
         private static void values(Writer w,float[] v)throws IOException{for(float x:v)w.write(","+x);}
         void write(OutputStream out,float[] extrinsics,boolean legacy,boolean atlas,boolean neural,boolean skip,
-                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after,boolean refine)throws IOException{
+                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after,boolean refine,String performance)throws IOException{
             try(ZipOutputStream zip=new ZipOutputStream(out)){
                 entry(zip,"metadata.json",w->{
                     w.write("{\"schema\":1,\"rgb_pose\":\"ARCore physical camera-to-anchor, xyzw, metres\","
@@ -101,6 +125,7 @@ final class ScanSession {
                         +"\"skip_retopology\":"+skip+",\"rgb_count\":"+images.size()+",\"depth_count\":"+depths.size()+","
                         +"\"rgb_limit_rejections\":"+rgbDropped+",\"depth_limit_rejections\":"+depthDropped+"}\n");
                 });
+                entry(zip,"capture_performance.txt",w->w.write(performance));
                 entry(zip,"rgb.csv",w->{
                     w.write("image,timestamp_ns,epoch,width,height,fx,fy,cx,cy,x_m,y_m,z_m,qx,qy,qz,qw,source\n");
                     for(Rgb f:images){
