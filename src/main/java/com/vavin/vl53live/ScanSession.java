@@ -52,13 +52,17 @@ final class ScanSession {
         return capturePixels(PhotoCapture.rgb(im,w,h),w,h,sw,sh,ts,t,q,f,pp,epoch,"cpu");
     }
     static Rgb capturePixels(int[] pixels,int w,int h,int sw,int sh,long ts,float[] t,float[] q,float[] f,float[] pp,int epoch,String source){
+        float sx=w/(float)sw,sy=h/(float)sh;
+        return captureCalibrated(pixels,w,h,ts,t,q,f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,epoch,source);
+    }
+    static Rgb captureCalibrated(int[] pixels,int w,int h,long ts,float[] t,float[] q,
+            float fx,float fy,float cx,float cy,int epoch,String source){
         if(pixels==null)return null;
         Bitmap bmp=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888);
         try{
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             if(!bmp.compress(Bitmap.CompressFormat.JPEG,95,out))return null;
-            float sx=w/(float)sw,sy=h/(float)sh;
-            return new Rgb(ts,t,q,w,h,epoch,f[0]*sx,f[1]*sy,(pp[0]+.5f)*sx-.5f,(pp[1]+.5f)*sy-.5f,out.toByteArray(),source);
+            return new Rgb(ts,t,q,w,h,epoch,fx,fy,cx,cy,out.toByteArray(),source);
         }finally{bmp.recycle();}
     }
     synchronized void photo(Rgb f){
