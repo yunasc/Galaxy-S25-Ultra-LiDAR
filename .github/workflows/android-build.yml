@@ -1,0 +1,130 @@
+name: Android build
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODEL_SHA256: afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: ${{ inputs.publish }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: ''
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-read-only: ${{ !inputs.publish }}
+
+      - name: Download and verify Depth Anything V2 model
+        run: |
+          mkdir -p build/generated/depthAssets
+          model=build/generated/depthAssets/depth_anything_v2_small.onnx
+          curl --fail --location --retry 3 --connect-timeout 15 \
+            https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/f7421df/onnx/model.onnx \
+            --output "$model"
+          echo "$MODEL_SHA256  $model" | sha256sum --check
+
+      - name: Bump patch version and Android versionCode
+        if: inputs.publish
+        id: version
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("build.gradle")
+          source = path.read_text()
+          match = re.search(r"(?m)^(\s*versionName\s+)['\"](\d+)\.(\d+)\.(\d+)['\"]\s*$", source)
+          code = re.search(r"(?m)^(\s*versionCode\s+)(\d+)\s*$", source)
+          if not match or not code:
+              raise SystemExit("Expected numeric versionCode and semantic versionName")
+          version = f"{match[2]}.{match[3]}.{int(match[4]) + 1}"
+          version_code = int(code[2]) + 1
+          source = re.sub(r"(?m)^(\s*versionName\s+)['\"]\d+\.\d+\.\d+['\"](?=[ \t]*$)",
+                          lambda m: f"{m[1]}'{version}'", source, count=1)
+          source = re.sub(r"(?m)^(\s*versionCode\s+)\d+(?=[ \t]*$)",
+                          lambda m: f"{m[1]}{version_code}", source, count=1)
+          path.write_text(source)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}", file=out)
+          PY
+
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Verify APK signature and embedded model
+        run: |
+          shopt -s nullglob
+          apks=(build/outputs/apk/debug/*.apk)
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
+          "${ANDROID_HOME:-${ANDROID_SDK_ROOT}}/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+          actual=$(unzip -p "$apk" assets/depth_anything_v2_small.onnx | sha256sum)
+          test "${actual%% *}" = "$MODEL_SHA256"
+
+      - name: Commit and tag verified version
+        if: inputs.publish
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build.gradle
+          git fetch origin --tags
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            # A previous attempt may have pushed the version before publishing.
+            test "$(git rev-parse "$tag^{commit}^")" = "$GITHUB_SHA"
+            test "$(git rev-parse "$tag^{tree}")" = "$(git write-tree)"
+          else
+            git commit -m "chore(release): $tag"
+            git tag "$tag"
+            # Never force-push or overwrite a concurrent merge.
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
+          fi
+
+      - name: Publish APK to GitHub Releases
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          asset="Galaxy-S25-Ultra-LiDAR-$VERSION.apk"
+          cp build/outputs/apk/debug/*.apk "$RUNNER_TEMP/$asset"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+          fi
+          if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset" >/dev/null; then
+            gh release upload "$tag" "$RUNNER_TEMP/$asset"
+          fi
+          gh release edit "$tag" --draft=false

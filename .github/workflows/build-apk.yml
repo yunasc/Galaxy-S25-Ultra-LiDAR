@@ -1,0 +1,34 @@
+name: Build Android APK
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name != 'push'
+    permissions:
+      contents: read
+    concurrency:
+      group: validate-apk-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/android-build.yml
+    with:
+      publish: false
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-android-release
+      cancel-in-progress: false
+    uses: ./.github/workflows/android-build.yml
+    with:
+      publish: true
