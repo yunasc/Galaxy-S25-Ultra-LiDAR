@@ -23,3 +23,6 @@ dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.2
 
 // Package the locally downloaded model; Gradle does not fetch model weights.
 android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/depthAssets'))
+
+// Feature extraction for opt-in sparse reconstruction.
+dependencies { implementation 'org.opencv:opencv:4.12.0' }

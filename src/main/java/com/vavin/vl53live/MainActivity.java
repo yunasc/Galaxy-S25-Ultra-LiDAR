@@ -36,6 +36,8 @@ public final class MainActivity extends Activity {
     static final String EXTRA_SURFACE_ATLAS="surface_atlas";
     static final String EXTRA_DIAGNOSTICS="scan_diagnostics";
     static final String EXTRA_SKIP_RETOPO="skip_retopology";
+    static final String EXTRA_SPARSE_REFINEMENT="sparse_refinement";
+    private boolean sparseRefinement;
     private boolean neuralAssist,surfaceAtlasMode,diagnostics,skipRetopo;
     private final ScanSession sessionCapture=new ScanSession();
     private Button sessionExport;
@@ -406,6 +408,7 @@ public final class MainActivity extends Activity {
         photos.setNeural(neuralAssist);
         ZoneGeometry.setLegacy(getIntent().getBooleanExtra(EXTRA_LEGACY_TOF,false));
         diagnostics=getIntent().getBooleanExtra(EXTRA_DIAGNOSTICS,false);
+        sparseRefinement=diagnostics&&getIntent().getBooleanExtra(EXTRA_SPARSE_REFINEMENT,false);
         skipRetopo=getIntent().getBooleanExtra(EXTRA_SKIP_RETOPO,false);
         scanExtrinsics=CalibrationSettings.load(this);
         map.setExtrinsics(new SensorExtrinsics(scanExtrinsics));
@@ -1320,20 +1323,20 @@ public final class MainActivity extends Activity {
         catch (RuntimeException e) {
             Log.d(TAG, "CPU image unavailable: " + e.getClass().getSimpleName());
         }
-        // Shared camera may not expose CPU images; use calibrated GPU readback.
-        if (rgb == null && (textureNeeded || (recordNeeded && record==null))) try {
+        // Diagnostic GPU readback is cropped to the valid overlap of CPU and GPU.
+        // Never stretch clamped texture borders or pretend upsampled pixels are native.
+        if(recordNeeded&&record==null){
+            try {
+                record=renderer.diagnosticRgb(frame,c,ts,t,q,f,pp,size,photoEpoch);
+            } catch(RuntimeException e) {
+                Log.w(TAG,"Calibrated diagnostic GPU capture",e);
+            }
+        }
+        if (rgb == null && textureNeeded) try {
             rgb = renderer.cameraRgb(frame);
         }
         catch (RuntimeException e) {
             Log.w(TAG, "GPU RGB capture", e);
-        }
-        if(recordNeeded&&record==null&&rgb!=null){
-            try {
-                record=ScanSession.capturePixels(rgb,PhotoMesh.W,PhotoMesh.H,size[0],size[1],ts,t,q,f,pp,photoEpoch,
-                    cpu?"cpu":"gpu");
-            } catch(RuntimeException e) {
-                Log.w(TAG,"Diagnostic JPEG capture",e);
-            }
         }
         if(recordNeeded){
             synchronized(pairing){
@@ -1360,9 +1363,9 @@ public final class MainActivity extends Activity {
     }
     private final class ArRenderer implements GLSurfaceView.Renderer {
         private int program, pa, uv, us, colorMode, w = 1, h = 1;
-        private int photoFbo, photoTarget;
+        private int photoFbo, photoTarget, photoWidth, photoHeight;
         private final FloatBuffer imageCorners = buffer(0, 0, 1, 0, 0, 1, 1, 1), imageUv = buffer(0, 0, 1, 0, 0, 1, 1, 1);
-        private final ByteBuffer rgbRead = ByteBuffer.allocateDirect(PhotoMesh.W * PhotoMesh.H * 4);
+        private ByteBuffer rgbRead;
         private long lastAdvisorTry;
         private int meshProgram, mp, ms, mquality, mmvp, malpha, mt, msampler, mtextured, mshowCoverage, atlasId;
         private PhotoMesh.Baked uploadedPhoto, failedPhoto;
@@ -1397,7 +1400,8 @@ public final class MainActivity extends Activity {
             uv = GLES20.glGetAttribLocation(program, "b");
             us = GLES20.glGetUniformLocation(program, "s");
             colorMode = GLES20.glGetUniformLocation(program, "colorMode");
-            photoFbo = photoTarget = 0;
+            photoFbo = photoTarget = photoWidth = photoHeight = 0;
+            rgbRead=null;
             meshProgram = GLES20.glCreateProgram();
             GLES20.glAttachShader(meshProgram, shader(GLES20.GL_VERTEX_SHADER,
                 "attribute vec3 p;attribute float shade;attribute float quality;" +
@@ -1497,12 +1501,37 @@ public final class MainActivity extends Activity {
                 failure("AR frame", e);
             }
         }
+        private ScanSession.Rgb diagnosticRgb(Frame frame,com.google.ar.core.Camera camera,long ts,
+                float[] t,float[] q,float[] f,float[] pp,int[] size,int epoch){
+            // Find the maximal centered axis-aligned CPU-image rectangle whose four
+            // corners lie in the GPU texture. UV mapping is affine for this API.
+            FloatBuffer uvIn=buffer(0,0,1,0,0,1,1,1),uvOut=buffer(0,0,0,0,0,0,0,0);
+            frame.transformCoordinates2d(Coordinates2d.IMAGE_NORMALIZED,uvIn,Coordinates2d.TEXTURE_NORMALIZED,uvOut);
+            float[] corners=new float[8];uvOut.position(0);uvOut.get(corners);
+            int[] textureSize=camera.getTextureIntrinsics().getImageDimensions();
+            RgbCrop crop=RgbCrop.calculate(corners,size[0],size[1],textureSize[0],textureSize[1],1280);
+            if(crop==null)return null;
+            int[] pixels=cameraRgb(frame,crop.width,crop.height,crop.left,crop.top,crop.right,crop.bottom);
+            return ScanSession.captureCalibrated(pixels,crop.width,crop.height,ts,t,q,
+                crop.fx(f[0],size[0]),crop.fy(f[1],size[1]),crop.cx(pp[0],size[0]),crop.cy(pp[1],size[1]),
+                epoch,"gpu-cropped");
+        }
         private int[] cameraRgb(Frame frame) {
+            return cameraRgb(frame,PhotoMesh.W,PhotoMesh.H,0,0,1,1);
+        }
+        private int[] cameraRgb(Frame frame,int width,int height,float left,float top,float right,float bottom) {
             if (frame.getTimestamp() == 0 || pa < 0 || uv < 0 || colorMode < 0) return null;
             int[] prior = new int[1];
             GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prior, 0);
             try {
+                if(photoFbo!=0&&(photoWidth!=width||photoHeight!=height)){
+                    GLES20.glDeleteFramebuffers(1,new int[]{photoFbo},0);
+                    GLES20.glDeleteTextures(1,new int[]{photoTarget},0);
+                    photoFbo=photoTarget=0;
+                }
                 if (photoFbo == 0) {
+                    photoWidth=width;photoHeight=height;
+                    rgbRead=ByteBuffer.allocateDirect(width*height*4);
                     int[] ids = new int[1];
                     GLES20.glGenTextures(1, ids, 0);
                     photoTarget = ids[0];
@@ -1511,7 +1540,7 @@ public final class MainActivity extends Activity {
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, PhotoMesh.W, PhotoMesh.H, 0, GLES20.GL_RGBA,
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0, GLES20.GL_RGBA,
                         GLES20.GL_UNSIGNED_BYTE, null);
                     GLES20.glGenFramebuffers(1, ids, 0);
                     photoFbo = ids[0];
@@ -1521,11 +1550,12 @@ public final class MainActivity extends Activity {
                 }
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, photoFbo);
                 if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) return null;
-                GLES20.glViewport(0, 0, PhotoMesh.W, PhotoMesh.H);
+                GLES20.glViewport(0, 0, width, height);
                 GLES20.glDisable(GLES20.GL_DEPTH_TEST);
                 GLES20.glDisable(GLES20.GL_BLEND);
                 // нижняя строка gl получает верхнюю строку изображения, чтобы чтение шло сверху вниз.
                 imageCorners.position(0);
+                imageCorners.put(new float[]{left,top,right,top,left,bottom,right,bottom}).position(0);
                 imageUv.position(0);
                 frame.transformCoordinates2d(Coordinates2d.IMAGE_NORMALIZED, imageCorners,
                     Coordinates2d.TEXTURE_NORMALIZED, imageUv);
@@ -1544,14 +1574,14 @@ public final class MainActivity extends Activity {
                 GLES20.glDisableVertexAttribArray(pa);
                 GLES20.glDisableVertexAttribArray(uv);
                 rgbRead.clear();
-                GLES20.glReadPixels(0, 0, PhotoMesh.W, PhotoMesh.H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgbRead);
+                GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgbRead);
                 int error = GLES20.glGetError();
                 if (error != GLES20.GL_NO_ERROR) {
                     Log.w(TAG, "RGB readback GL error " + error);
                     return null;
                 }
                 rgbRead.position(0);
-                int[] out = new int[PhotoMesh.W * PhotoMesh.H];
+                int[] out = new int[width * height];
                 for (int i = 0; i < out.length; i++) {
                     int r = rgbRead.get() & 255, g = rgbRead.get() & 255, b = rgbRead.get() & 255;
                     rgbRead.get();
@@ -1844,6 +1874,8 @@ public final class MainActivity extends Activity {
         final float[] after=finalReady?m.data:null;
         final float[] extrinsics=scanExtrinsics.clone();
         final boolean legacy=ZoneGeometry.legacy();
+        if(sparseRefinement&&recorded.images.size()>=3)
+            Toast.makeText(this,"Оптимизация поз и экспорт сессии…",Toast.LENGTH_LONG).show();
         new Thread(()->{
             Uri uri=null;
             try{
@@ -1857,7 +1889,7 @@ public final class MainActivity extends Activity {
                 if(uri==null)throw new IOException("MediaStore ZIP");
                 try(OutputStream out=getContentResolver().openOutputStream(uri)){
                     if(out==null)throw new IOException("ZIP output stream");
-                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after);
+                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement);
                 }
                 ContentValues ready=new ContentValues();ready.put(MediaStore.Downloads.IS_PENDING,0);
                 getContentResolver().update(uri,ready,null,null);
