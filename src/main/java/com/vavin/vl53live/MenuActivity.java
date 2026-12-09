@@ -82,7 +82,7 @@ public final class MenuActivity extends Activity {
         root.addView(rgbSize,new LinearLayout.LayoutParams(-1,-2));
         Button diagnostic=new Button(this);
         diagnostic.setAllCaps(false);
-        diagnostic.setText("Фотограмметрия / диагностика (экспорт ZIP)");
+        diagnostic.setText("Фотограмметрия объекта");
         diagnostic.setOnClickListener(v->{
             Intent intent=new Intent(this,MainActivity.class);
             intent.putExtra(MainActivity.EXTRA_DIAGNOSTICS,true);

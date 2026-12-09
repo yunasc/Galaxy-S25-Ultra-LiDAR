@@ -48,6 +48,7 @@ public final class MainActivity extends Activity {
     },"diagnostic-rgb"));
     private boolean neuralAssist,surfaceAtlasMode,diagnostics,skipRetopo;
     private final ScanSession sessionCapture=new ScanSession();
+    private volatile ObjectHull.Result objectResult;
     private Button sessionExport;
     private TextView sessionLabel;
     private final AtomicBoolean sessionSaving=new AtomicBoolean();
@@ -163,13 +164,25 @@ public final class MainActivity extends Activity {
             return PlaneMap.constrain(MeshPolish.smooth(MeshUnify.repair(smooth),2),planes);
         }
         MeshData(int scan, ScanMap.Snapshot s, boolean finalQuality, boolean fastScan,MeshData previous,
-                java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress, boolean skipRetopo, boolean diagnostics) {
+                java.util.function.UnaryOperator<float[]> assist,java.util.function.BiConsumer<Integer,String> progress, boolean skipRetopo, boolean diagnostics, ObjectHull.Result object) {
             this.scan = scan;
             frames = s.frames;
             confirmed=s.confirmed;planeEpoch=s.planeEpoch;edgeRevision=s.edgeRevision;
             this.finalQuality = finalQuality;
             this.rapid = fastScan;
             correction = s.bias;
+            if(finalQuality&&object!=null&&object.accepted()){
+                // The object hull is already a closed outer envelope. Do not pass it
+                // through scene hole filling, plane constraints or FinalRetopology.
+                data=object.mesh;baseData=data;referenceMesh=data;
+                referencePoints=object.filteredTof;referenceNormals=new float[referencePoints.length];
+                baseCoverage=new float[data.length/4];coverageArray=null;coverageValues=null;
+                count=data.length/SurfaceMesh.STRIDE;area=SurfaceMesh.area(data);
+                vertices=ByteBuffer.allocateDirect(Math.max(4,data.length*4)).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                vertices.put(data).flip();
+                progress.accept(72,"Геометрия объекта готова");
+                return;
+            }
             if(s.surfaceAtlas!=null){
                 if(finalQuality)progress.accept(8,"Построение сетки поверхностей");
                 SurfaceAtlas.Mesh built=SurfaceAtlas.mesh(s.surfaceAtlas,finalQuality);
@@ -320,9 +333,24 @@ public final class MainActivity extends Activity {
                         ScanMap.Snapshot snap = map.snapshot(!highQuality);
                         builtFrames = snap.frames;
                         if (scanId != id) return;
+                        ObjectHull.Result object=null;
+                        if(highQuality&&diagnostics){
+                            object=objectResult;
+                            if(object==null){
+                                progress(id,3,"Выделение объекта");
+                                object=ObjectHull.run(sessionCapture.snapshot().images,snap.xyz,
+                                    value->progress(id,value,value<40?"Выделение объекта":"Реконструкция силуэтов"));
+                                if(scanId!=id)return;
+                                objectResult=object;
+                                if(!object.accepted()){
+                                    Log.w(TAG,object.report);
+                                    progress(id,5,"Недостаточно данных объекта — исходная геометрия");
+                                }
+                            }
+                        }
                         MeshData made = new MeshData(id,snap,highQuality,rapid,meshData,
                             highQuality && neuralAssist ? mesh -> assistMesh(id, mesh, snap) : null,
-                            (percent,stage)->{if(highQuality)progress(id,percent,stage);},skipRetopo,diagnostics);
+                            (percent,stage)->{if(highQuality)progress(id,percent,stage);},skipRetopo,diagnostics,object);
                         if (scanId == id) {
                             MeshData prior = meshData;
                             // красный черновик не должен попасть в итоговый просмотр или экспорт.
@@ -374,7 +402,7 @@ public final class MainActivity extends Activity {
                         ui.post(()->{if(scanId==id&&resumed)Toast.makeText(MainActivity.this,"Текстура не построена. Геометрию можно сохранить.",Toast.LENGTH_LONG).show();});
                     }
                     finally {
-                        progress(id,100,"Модель готова");
+                        progress(id,100,objectResult!=null&&objectResult.accepted()?"Модель объекта готова":"Модель готова");
                         photoBusy.set(false);
                     }
                 }
@@ -402,9 +430,15 @@ public final class MainActivity extends Activity {
             }
             if(sessionExport!=null){
                 sessionExport.setVisibility(scanComplete?View.VISIBLE:View.GONE);
-                sessionExport.setEnabled(scanComplete&&!sessionSaving.get()&&!diagnosticBusy.get());
+                sessionExport.setEnabled(scanComplete&&!sessionSaving.get()&&!diagnosticBusy.get()
+                    &&!meshBusy.get()&&!photoBusy.get()&&objectResult!=null&&(processingFailed||processingPercent>=100));
             }
-            if(sessionLabel!=null)sessionLabel.setText(sessionCapture.status()+" • "+captureBudget.width()+" px"+(diagnosticBusy.get()?" • RGB…":""));
+            if(sessionLabel!=null){
+                ObjectHull.Result object=objectResult;
+                sessionLabel.setText(sessionCapture.status()+" • "+captureBudget.width()+" px"+
+                    (diagnosticBusy.get()?" • RGB…":"")+
+                    (object==null?"":object.accepted()?" • Модель объекта":" • Резервная геометрия ToF"));
+            }
             ui.postDelayed(this, 220);
         }
     };
@@ -639,7 +673,7 @@ public final class MainActivity extends Activity {
             showPhotos = true;
             photos.clear();
             finishPreview=null;
-            if(diagnostics){sessionCapture.reset();captureBudget.reset(rgbWidth);}
+            if(diagnostics){sessionCapture.reset();captureBudget.reset(rgbWidth);objectResult=null;}
             map.clear();
             gate.reset();
             overlaySafe = false;
@@ -1916,9 +1950,11 @@ public final class MainActivity extends Activity {
         }
     }
     private void saveSession(){
-        if(scanning||!scanComplete||diagnosticBusy.get()||!sessionSaving.compareAndSet(false,true))return;
+        if(scanning||!scanComplete||diagnosticBusy.get()||meshBusy.get()||photoBusy.get()
+            ||objectResult==null||(!processingFailed&&processingPercent<100)||!sessionSaving.compareAndSet(false,true))return;
         final ScanSession.Snapshot recorded=sessionCapture.snapshot();
         final String performance=captureBudget.report();
+        final ObjectHull.Result object=objectResult;
         final float[] preview=finishPreview;
         final MeshData m=meshData;
         final boolean finalReady=m!=null&&m.scan==scanId&&m.finalQuality;
@@ -1941,7 +1977,7 @@ public final class MainActivity extends Activity {
                 if(uri==null)throw new IOException("MediaStore ZIP");
                 try(OutputStream out=getContentResolver().openOutputStream(uri)){
                     if(out==null)throw new IOException("ZIP output stream");
-                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement,performance);
+                    recorded.write(out,extrinsics,legacy,surfaceAtlasMode,neuralAssist,skipRetopo,cloud,preview,before,after,sparseRefinement,performance,object);
                 }
                 ContentValues ready=new ContentValues();ready.put(MediaStore.Downloads.IS_PENDING,0);
                 getContentResolver().update(uri,ready,null,null);

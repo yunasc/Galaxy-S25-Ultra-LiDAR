@@ -114,7 +114,7 @@ final class ScanSession {
         }
         private static void values(Writer w,float[] v)throws IOException{for(float x:v)w.write(","+x);}
         void write(OutputStream out,float[] extrinsics,boolean legacy,boolean atlas,boolean neural,boolean skip,
-                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after,boolean refine,String performance)throws IOException{
+                   ScanMap.Snapshot cloud,float[] preview,float[] before,float[] after,boolean refine,String performance,ObjectHull.Result object)throws IOException{
             try(ZipOutputStream zip=new ZipOutputStream(out)){
                 entry(zip,"metadata.json",w->{
                     w.write("{\"schema\":1,\"rgb_pose\":\"ARCore physical camera-to-anchor, xyzw, metres\","
@@ -126,6 +126,13 @@ final class ScanSession {
                         +"\"rgb_limit_rejections\":"+rgbDropped+",\"depth_limit_rejections\":"+depthDropped+"}\n");
                 });
                 entry(zip,"capture_performance.txt",w->w.write(performance));
+                if(object!=null){
+                    entry(zip,"object/report.txt",w->w.write(object.report));
+                    if(object.accepted()){
+                        entry(zip,"object/hull.obj",w->MeshExport.obj(w,object.mesh));
+                        entry(zip,"object/tof_filtered.ply",object::ply);
+                    }
+                }
                 entry(zip,"rgb.csv",w->{
                     w.write("image,timestamp_ns,epoch,width,height,fx,fy,cx,cy,x_m,y_m,z_m,qx,qy,qz,qw,source\n");
                     for(Rgb f:images){
